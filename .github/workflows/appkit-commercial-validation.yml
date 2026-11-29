@@ -1,0 +1,32 @@
+name: App Kit commercial staging validation
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  staging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    services:
+      mariadb:
+        image: mariadb:11.4
+        env:
+          MARIADB_ROOT_PASSWORD: fixture-only
+          MARIADB_DATABASE: srf_fixture
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s --health-timeout=5s --health-retries=20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - run: |
+          if ! php -m | grep -qi '^pdo_mysql$'; then sudo apt-get -qq update; sudo apt-get -qq install -y php-cli php-mysql; fi
+          php -l src/StripeWebhook.php
+          php -l src/Billing.php
+          php tests/appkit_billing_fixture.php
+          node --check sw.js
+          node tests/appkit_service_worker.cjs

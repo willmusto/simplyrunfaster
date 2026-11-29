@@ -236,19 +236,38 @@ class Billing
      * and sync the users row so access is granted immediately (not only on the
      * async webhook).
      */
+    public static function checkoutMatchesAccount($session, $subscription, array $row, int $userId): bool
+    {
+        $customer=(string)($row['stripe_customer_id']??'');
+        return $customer!=='' && (int)($row['id']??0)===$userId
+            && (string)($session['customer']??'')===$customer
+            && (string)($session['metadata']['srf_user_id']??'')===(string)$userId
+            && ($session['mode']??'')==='subscription' && ($session['status']??'')==='complete'
+            && in_array($session['payment_status']??'', ['paid','no_payment_required'],true)
+            && (string)($subscription['customer']??'')===$customer
+            && (string)($subscription['metadata']['srf_user_id']??'')===(string)$userId;
+    }
+
     public static function syncFromCheckoutSession(string $sessionId, int $userId, PDO $db): void
     {
         $client = self::client();
-        if (!$client || $sessionId === '') return;
+        if (!$client || $sessionId === '' || $db->inTransaction()) return;
         try {
-            $session = $client->checkout->sessions->retrieve($sessionId, ['expand' => ['subscription']]);
-            $sub = $session->subscription ?? null;
-            if (is_string($sub)) {
-                $sub = $client->subscriptions->retrieve($sub, []);
+            $db->beginTransaction();
+            $stmt=$db->prepare('SELECT id,stripe_customer_id FROM users WHERE id=? FOR UPDATE');
+            $stmt->execute([$userId]);$row=$stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$row || empty($row['stripe_customer_id'])) throw new RuntimeException('Unbound customer');
+            $session=$client->checkout->sessions->retrieve($sessionId, ['expand'=>['subscription']]);
+            $sub=$session->subscription??null;
+            if (is_string($sub)) $sub=$client->subscriptions->retrieve($sub,[]);
+            if (!$sub || !self::checkoutMatchesAccount($session,$sub,$row,$userId)) {
+                throw new RuntimeException('Checkout ownership mismatch');
             }
-            if ($sub) self::syncSubscription($sub, $userId, $db);
+            self::syncSubscription($sub,$userId,$db);
+            $db->commit();
         } catch (\Throwable $e) {
-            error_log('Billing::syncFromCheckoutSession failed for user ' . $userId . ': ' . $e->getMessage());
+            if ($db->inTransaction()) $db->rollBack();
+            error_log('Billing: checkout synchronization needs inspection');
         }
     }
 
